@@ -97,7 +97,7 @@ class TrackerNode(Node):
     def _prepare_detections(self, result, depth_image):
         """
         Convert YOLO result + Depth to 3D Detection list.
-        Each detection: {'bbox3d': [h, w, l, x, y, z, theta], 'score': float, 'cls': int}
+        Each detection: {'bbox3d': [x, y, z, l, w, h], 'score': float, 'cls': int}
         """
         detections = []
         
@@ -133,10 +133,8 @@ class TrackerNode(Node):
                     # Shift center behind the surface (depth measures front face)
                     z += l_real / 2
                     
-                    theta = 0
-                    
-                    # KF state format: [x, y, z, theta, l, w, h]
-                    bbox3d = np.array([x, y, z, theta, l_real, w_real, h_real])
+                    # KF state format: [x, y, z, l, w, h]
+                    bbox3d = np.array([x, y, z, l_real, w_real, h_real])
                     
                     detections.append({
                         'bbox3d': bbox3d,
@@ -160,11 +158,11 @@ class TrackerNode(Node):
             return
 
         for track in tracked_objects:
-            # KF State: x, y, z, theta, l, w, h, id, score, cls, vx, vy, vz
+            # KF State: x, y, z, l, w, h, id, score, cls, vx, vy, vz
             res = track.result
-            x, y, z, theta, l, w, h = res[:7]
-            track_id = int(res[7])
-            vx, vy, vz = map(float, res[10:13])
+            x, y, z, l, w, h = res[:6]
+            track_id = int(res[6])
+            vx, vy, vz = res[9], res[10], res[11]
             
             color = self._get_color(track_id)
             
@@ -185,7 +183,7 @@ class TrackerNode(Node):
                         cv2.line(frame, (u1, v1), (u2, v2), color, 2)
 
                 # Draw 3D Bounding Box
-                self._draw_3d_box(frame, x, y, z, l, w, h, theta, track_id, color)
+                self._draw_3d_box(frame, x, y, z, l, w, h, track_id, color)
 
                 # Draw Text and Circle at Front Face (Surface)
                 z_front = z - l / 2
@@ -204,12 +202,7 @@ class TrackerNode(Node):
         cv2.imshow("3D Tracker", frame)
         cv2.waitKey(1)
 
-    def _draw_3d_box(self, frame, x, y, z, l, w, h, theta, track_id, color):
-        # ... logic ...
-        
-        c = np.cos(theta)
-        s = np.sin(theta)
-        R = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    def _draw_3d_box(self, frame, x, y, z, l, w, h, track_id, color):
         
         x_corners = [w/2, w/2, -w/2, -w/2, w/2, w/2, -w/2, -w/2]
         y_corners = [h/2, -h/2, -h/2, h/2, h/2, -h/2, -h/2, h/2]
@@ -270,7 +263,7 @@ class TrackerNode(Node):
         return None
 
     def _prepare_detections(self, result, depth_image):
-        # Redefined to match KF state order [x, y, z, theta, l, w, h]
+        # Redefined to match KF state order [x, y, z, l, w, h]
         detections = []
         if result.boxes:
             boxes = result.boxes.xywh.cpu().numpy()
@@ -292,10 +285,9 @@ class TrackerNode(Node):
                     h_real = h * z / self.fy
                     w_real = w * z / self.fx
                     l_real = 0.5 
-                    theta = 0 
                     
-                    # KF State Order: [x, y, z, theta, l, w, h]
-                    bbox3d = np.array([x, y, z, theta, l_real, w_real, h_real])
+                    # KF State Order: [x, y, z, l, w, h]
+                    bbox3d = np.array([x, y, z, l_real, w_real, h_real])
                     
                     detections.append({
                         'bbox3d': bbox3d,

@@ -1,27 +1,36 @@
 # BoT-SORT 3D Tracker Configuration
-# All distance thresholds are in normalized range [0, 1] where 1.0 ≈ 2m in 3D space
+# Cost matrix is (1 - 3D_IoU_axis_aligned), range [0,1]. 0 = perfect overlap, 1 = no overlap.
 
 # --- Detection Filtering ---
-track_high_thresh: 0.5    # Min confidence for first-pass association
-track_low_thresh: 0.1     # Min confidence for second-pass (low-conf recovery)
-new_track_thresh: 0.6     # Min confidence to initialize a new track
+# score >= track_high_thresh  → first-pass (high-conf) detections
+# track_low_thresh < score < track_high_thresh → second-pass (low-conf) detections
+# score < track_low_thresh → ignored entirely
+track_high_thresh: 0.5    # Splits detections into high-conf (>=0.5) vs low-conf
+track_low_thresh: 0.1     # Floor: detections below this are discarded
+new_track_thresh: 0.6     # Unmatched detections need score >= this to spawn a new track
 
-# --- Association ---
-match_thresh: 0.4          # First-pass matching threshold (normalized; 0.4 ≈ 0.8m)
-second_match_thresh: 0.25  # Second-pass threshold (low-conf detections; 0.25 ≈ 0.5m)
-unconfirmed_thresh: 0.35   # Third-pass threshold (unconfirmed tracks; 0.35 ≈ 0.7m)
+# --- Association Thresholds ---
+# All three are compared against cost = (1 - IoU_3D) via linear_assignment_3d().
+# A match is rejected if cost > thresh (i.e., IoU < 1 - thresh).
+match_thresh: 0.4          # First-pass: high-conf dets vs (tracked + lost). Needs IoU >= 0.6
+second_match_thresh: 0.25  # Second-pass: low-conf dets vs remaining tracked. Needs IoU >= 0.75
+unconfirmed_thresh: 0.35   # Third-pass: leftover high-conf dets vs unconfirmed. Needs IoU >= 0.65
 
 # --- Track Lifecycle ---
-track_buffer: 10           # Frames to keep lost track before removal
+# max_time_lost = int(frame_rate / 30 * track_buffer). At 30 fps → 10 frames.
+track_buffer: 20           # Base buffer; lost tracks removed after max_time_lost frames
 
 # --- ReID / Appearance ---
-with_reid: true            # Enable appearance embedding for anti-swap
-proximity_thresh: 0.5      # Don't use appearance if position cost > this
-appearance_thresh: 0.40    # Reject appearance match if embedding dist > this
-model: "auto"              # ReID model ("auto" = YOLO native features)
+with_reid: true            # Enable ReID appearance embedding to reduce ID swaps
+# proximity_thresh gates ReID: if (1 - IoU) > 0.5 (IoU < 0.5), skip ReID for that pair.
+proximity_thresh: 0.5      # Max IoU-cost to allow ReID fusion (pairs beyond this use IoU only)
+# appearance_thresh gates embedding match: cosine_dist/2 > (1 - 0.40) = 0.60 → reject.
+# Higher value = stricter (smaller max distance). 0.40 allows up to 0.60 normalized distance.
+appearance_thresh: 0.40    # ReID strictness. Rejects if cosine_dist/2 > (1 - this) = 0.60
+model: "auto"              # "auto" = YOLO native features (no external model loaded)
 
-# --- Legacy (required by parent class but unused in 3D) ---
-fuse_score: false
-aspect_ratio_thresh: 1.6
-min_box_area: 10
-gmc_method: "sparseOptFlow"
+# --- Legacy (required by parent BOTSORT class, not used in 3D path) ---
+fuse_score: false          # 2D score fusion — skipped; 3D get_dists() doesn't call fuse_score()
+aspect_ratio_thresh: 1.6   # 2D aspect-ratio filter — not applied in 3D update()
+min_box_area: 10           # 2D min-area filter — not applied in 3D update()
+gmc_method: "sparseOptFlow" # 2D camera-motion compensation — not used in 3D

@@ -6,17 +6,16 @@ import numpy as np
 from .basetrack import TrackState
 
 class BOTrack3D(BOTrack):
-    shared_kalman = KalmanFilter3D(np.zeros(7)) # Dummy init
+    shared_kalman = KalmanFilter3D(np.zeros(6)) # Dummy init
 
     def __init__(self, bbox3d, score, cls, feat=None, feat_history=50):
-        # bbox3d: [x, y, z, theta, l, w, h]
+        # bbox3d: [x, y, z, l, w, h]
         # Call parent with dummy 2D box; we override all KF logic anyway
         super().__init__(np.array([0, 0, 0, 0, 0]), score, cls, feat, feat_history)
         
         self.bbox3d = bbox3d
         self.kalman_filter = None
         self.mean = None
-        self.covariance = None
         self.covariance = None
         self.is_activated = False
         self.history = [] # Store history of (x, y, z)
@@ -27,7 +26,7 @@ class BOTrack3D(BOTrack):
         self.track_id = self.next_id()
         
         # Initialize 3D Kalman Filter
-        # State: 10D: x, y, z, theta, l, w, h, vx, vy, vz
+        # State: 9D: x, y, z, l, w, h, vx, vy, vz
         self.kf = KalmanFilter3D(self.bbox3d, self.track_id)
         
         self.tracklet_len = 0
@@ -43,7 +42,7 @@ class BOTrack3D(BOTrack):
         
         # Sync state back to bbox3d for matching
         state = self.kf.get_state()
-        self.bbox3d = state[:7] # Update current position estimate
+        self.bbox3d = state[:6] # Update current position estimate
         
     def update(self, new_track, frame_id):
         self.frame_id = frame_id
@@ -56,11 +55,11 @@ class BOTrack3D(BOTrack):
         new_bbox3d = new_track.bbox3d
         
         # Update KF
-        self.kf.update(new_bbox3d[:7])
+        self.kf.update(new_bbox3d[:6])
         
         # Sync state
         state = self.kf.get_state()
-        self.bbox3d = state[:7]
+        self.bbox3d = state[:6]
         self.velocity = self.kf.get_velocity()
         
         self.history.append(self.bbox3d[:3])
@@ -82,11 +81,11 @@ class BOTrack3D(BOTrack):
         new_bbox3d = new_track.bbox3d
         
         # Update KF
-        self.kf.update(new_bbox3d[:7])
+        self.kf.update(new_bbox3d[:6])
         
         # Sync state
         state = self.kf.get_state()
-        self.bbox3d = state[:7]
+        self.bbox3d = state[:6]
         self.velocity = self.kf.get_velocity()
         
         self.history.append(self.bbox3d[:3])
@@ -102,13 +101,13 @@ class BOTrack3D(BOTrack):
 
     @property
     def result(self):
-        # Return 3D result: [h, w, l, x, y, z, theta, ID, vx, vy, vz]
+        # Return 3D result: [x, y, z, l, w, h, ID, score, cls, vx, vy, vz]
         state = self.kf.get_state()
-        velocity = self.kf.get_velocity()
+        velocity = self.kf.get_velocity().flatten()
         
-        # Returning: x, y, z, l, w, h, theta, id, score, class, vx, vy, vz
-        res = [*state[:7], self.track_id, self.score, self.cls]
-        res.extend(velocity)
+        # Returning: x, y, z, l, w, h, id, score, class, vx, vy, vz
+        res = [*state[:6], self.track_id, self.score, self.cls]
+        res.extend(velocity.tolist())
         return res
         
     def get_history(self):
@@ -160,9 +159,6 @@ class BOTSORT_3D(BOTSORT):
         dists_norm = 1.0 - iou_sim
         
         # Gate: tracks too far apart can't be the same person
-        # Proximity thresh is now IoU based. 
-        # If proximity_thresh is 0.5 (from config), we gate if IoU < (1-0.5) = 0.5?
-        # No, config comment says: "Don't use appearance if position cost > this"
         # If cost > 0.5 => IoU < 0.5. So we filter out low overlaps.
         dists_mask = dists_norm > self.proximity_thresh
         
@@ -222,16 +218,6 @@ class BOTSORT_3D(BOTSORT):
         # ============================================================
         dists = self.get_dists(strack_pool, detections)
         
-        # DEBUG
-        if len(detections) > 0:
-            print(f"Frame {self.frame_id}: {len(detections)} Hi-Conf + {len(detections_second)} Lo-Conf Dets, "
-                  f"{len(strack_pool)} Pool, {len(unconfirmed)} Unconfirmed")
-            for i, det in enumerate(detections):
-                print(f"  Det {i}: [{det.bbox3d[0]:.3f}, {det.bbox3d[1]:.3f}, {det.bbox3d[2]:.3f}] Score: {det.score:.3f}")
-            for trk in strack_pool[:5]:  # Print first 5 only
-                print(f"  Trk {trk.track_id}: [{trk.bbox3d[0]:.3f}, {trk.bbox3d[1]:.3f}, {trk.bbox3d[2]:.3f}] Score: {trk.score:.3f}")
-            if len(strack_pool) > 5:
-                print(f"  ... and {len(strack_pool) - 5} more tracks")
 
         matches, u_track, u_detection = linear_assignment_3d(dists, thresh=self.args.match_thresh)
 
