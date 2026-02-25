@@ -65,6 +65,24 @@ def euclidean_distance_3d(bboxes1, bboxes2):
     dists = cdist(centers1, centers2)
     return dists
 
+def embedding_distance(tracks, detections, metric="cosine"):
+    """
+    Compute distance between tracks and detections based on ReID embeddings.
+    Args:
+        tracks: list of track objects with smooth_feat attribute
+        detections: list of detection objects with curr_feat attribute
+        metric: distance metric (default: cosine)
+    Returns:
+        cost_matrix: (N, M) distance matrix
+    """
+    cost_matrix = np.zeros((len(tracks), len(detections)), dtype=np.float32)
+    if cost_matrix.size == 0:
+        return cost_matrix
+    det_features = np.asarray([d.curr_feat for d in detections], dtype=np.float32)
+    track_features = np.asarray([t.smooth_feat for t in tracks], dtype=np.float32)
+    cost_matrix = np.maximum(0.0, cdist(track_features, det_features, metric))
+    return cost_matrix
+
 def linear_assignment_3d(cost_matrix, thresh):
     if cost_matrix.size == 0:
         return np.empty((0, 2), dtype=int), tuple(range(cost_matrix.shape[0])), tuple(range(cost_matrix.shape[1]))

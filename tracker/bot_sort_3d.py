@@ -1,7 +1,6 @@
 from .bot_sort import BOTSORT, BOTrack, ReID
 from .utils.kalman_filter_3d import KalmanFilter3D
-from .utils.matching_3d import iou_3d, linear_assignment_3d, euclidean_distance_3d
-from .utils import matching
+from .utils.matching_3d import iou_3d, linear_assignment_3d, euclidean_distance_3d, embedding_distance
 import numpy as np
 from .basetrack import TrackState
 
@@ -114,33 +113,57 @@ class BOTrack3D(BOTrack):
         return self.history
 
 class BOTSORT_3D(BOTSORT):
-    def __init__(self, args, frame_rate=30):
+    def __init__(self, args, frame_rate=30, model=None):
         super().__init__(args, frame_rate)
         
-        # ReID encoder (reuse parent's encoder if with_reid is set)
         self.proximity_thresh = args.proximity_thresh
         self.appearance_thresh = args.appearance_thresh
         self.second_match_thresh = getattr(args, 'second_match_thresh', 0.25)
         self.unconfirmed_thresh = getattr(args, 'unconfirmed_thresh', 0.35)
         
-    def init_track(self, results, img=None):
-        """Initialize BOTrack3D objects from 3D detection dicts."""
-        # If ReID is enabled and we have an image, extract features from 2D crops
-        feats = None
-        if self.args.with_reid and self.encoder is not None and img is not None:
-            # Build 2D bboxes for crop extraction: [cx, cy, w, h, idx]
-            bboxes_2d = []
-            for i, res in enumerate(results):
-                if 'bbox_2d' in res and res['bbox_2d'] is not None:
-                    cx, cy, bw, bh = res['bbox_2d']
-                    bboxes_2d.append([cx, cy, bw, bh, i])
-            if len(bboxes_2d) > 0:
-                bboxes_2d = np.array(bboxes_2d)
-                feats = self.encoder(img, bboxes_2d)
+        # ReID: Hook the detector's feature maps for auto mode
+        self._feats = None
+        self._feat_hook_handle = None
+        if args.with_reid and model is not None:
+            try:
+                detect_head = model.model.model[-1]
+                def _feat_hook(module, input):
+                    self._feats = [f.detach() for f in input[0]]
+                self._feat_hook_handle = detect_head.register_forward_pre_hook(_feat_hook)
+            except Exception:
+                pass  # Hook failed, ReID features won't be available
+    
+    def _extract_reid_feature(self, x_c, y_c, img_w, img_h):
+        """Extract ReID feature from hooked feature maps at detection center."""
+        if self._feats is None or len(self._feats) == 0:
+            return None
         
+        # Use the deepest feature map (P5) — most semantic, best for appearance
+        feat_map = self._feats[-1]  # (1, C, H, W)
+        _, C, fh, fw = feat_map.shape
+        
+        # Map image coordinates to feature map coordinates
+        fx = min(max(int(x_c * fw / img_w), 0), fw - 1)
+        fy = min(max(int(y_c * fh / img_h), 0), fh - 1)
+        
+        return feat_map[0, :, fy, fx].cpu().numpy()
+
+    def init_track(self, results, img=None):
+        """Initialize BOTrack3D objects from 3D detection dicts.
+        
+        Extracts ReID features internally from hooked feature maps.
+        """
         tracks = []
         for i, res in enumerate(results):
-            feat = feats[i] if feats is not None and i < len(feats) else res.get('feat')
+            feat = res.get('feat')
+            # If no pre-extracted feature, try to extract from hooked feature maps
+            if feat is None and self._feats is not None:
+                bbox_2d = res.get('bbox_2d')
+                img_shape = res.get('img_shape')
+                if bbox_2d is not None and img_shape is not None:
+                    x_c, y_c = bbox_2d[0], bbox_2d[1]
+                    img_w, img_h = img_shape
+                    feat = self._extract_reid_feature(x_c, y_c, img_w, img_h)
             track = BOTrack3D(res['bbox3d'], res['score'], res['cls'], feat)
             tracks.append(track)
         return tracks
@@ -168,7 +191,7 @@ class BOTSORT_3D(BOTSORT):
             has_feats = (all(t.smooth_feat is not None for t in tracks) and
                         all(d.curr_feat is not None for d in detections))
             if has_feats:
-                emb_dists = matching.embedding_distance(tracks, detections) / 2.0
+                emb_dists = embedding_distance(tracks, detections) / 2.0
                 emb_dists[emb_dists > (1 - self.appearance_thresh)] = 1.0
                 emb_dists[dists_mask] = 1.0  # Don't use appearance for distant tracks
                 dists_norm = np.minimum(dists_norm, emb_dists)

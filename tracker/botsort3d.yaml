@@ -27,7 +27,7 @@ proximity_thresh: 0.5      # Max IoU-cost to allow ReID fusion (pairs beyond thi
 # appearance_thresh gates embedding match: cosine_dist/2 > (1 - 0.40) = 0.60 → reject.
 # Higher value = stricter (smaller max distance). 0.40 allows up to 0.60 normalized distance.
 appearance_thresh: 0.40    # ReID strictness. Rejects if cosine_dist/2 > (1 - this) = 0.60
-model: "auto"              # "auto" = YOLO native features (no external model loaded)
+model: "auto"              # "auto" = reuse detector features via hook. Or set to a model path like "yolo11n-cls.pt"
 
 # --- Legacy (required by parent BOTSORT class, not used in 3D path) ---
 fuse_score: false          # 2D score fusion — skipped; 3D get_dists() doesn't call fuse_score()

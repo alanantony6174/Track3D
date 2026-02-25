@@ -25,7 +25,7 @@ class TrackerNode(Node):
 
         self.get_logger().info(f"Loading YOLO model: {self.model_path}")
         self.model = YOLO(self.model_path)
-        self.model.to('cpu') 
+        self.model.to('cpu')
         
         # Load 3D Tracker config from YAML
         config_path = os.path.join(os.path.dirname(__file__), 'tracker', 'botsort3d.yaml')
@@ -34,7 +34,8 @@ class TrackerNode(Node):
         args = SimpleNamespace(**cfg)
         self.get_logger().info(f"Loaded 3D tracker config from {config_path}")
         
-        self.tracker = BOTSORT_3D(args, frame_rate=30)
+        # Pass YOLO model to tracker for ReID auto-mode feature extraction
+        self.tracker = BOTSORT_3D(args, frame_rate=30, model=self.model)
         self.get_logger().info("3D BOTSORT Tracker Initialized.")
 
         # Camera Intrinsics (Provided by User)
@@ -94,57 +95,7 @@ class TrackerNode(Node):
             import traceback
             traceback.print_exc()
 
-    def _prepare_detections(self, result, depth_image):
-        """
-        Convert YOLO result + Depth to 3D Detection list.
-        Each detection: {'bbox3d': [x, y, z, l, w, h], 'score': float, 'cls': int}
-        """
-        detections = []
-        
-        if result.boxes:
-            boxes = result.boxes.xywh.cpu().numpy() # x_c, y_c, w, h
-            scores = result.boxes.conf.cpu().numpy()
-            classes = result.boxes.cls.cpu().numpy()
-            
-            for i, box in enumerate(boxes):
-                x_c, y_c, w, h = box
-                score = scores[i]
-                cls = int(classes[i])
-                
-                # Get Depth
-                depth_m = self._calculate_depth(depth_image, (int(x_c), int(y_c)))
-                
-                if depth_m is not None and depth_m > 0:
-                    # Project to 3D (Camera Coordinates)
-                    # Z = depth
-                    # X = (u - cx) * Z / fx
-                    # Y = (v - cy) * Z / fy
-                    z = depth_m
-                    x = (x_c - self.cx) * z / self.fx
-                    y = (y_c - self.cy) * z / self.fy
-                    
-                    # Estimate Dimensions (Approximation for Person)
-                    # Height in pixels is h. H_real = h * Z / fy
-                    # Width in pixels is w. W_real = w * Z / fx
-                    h_real = h * z / self.fy
-                    w_real = w * z / self.fx
-                    l_real = 0.3 # Assumed thickness for person (approx 30cm)
-                    
-                    # Shift center behind the surface (depth measures front face)
-                    z += l_real / 2
-                    
-                    # KF state format: [x, y, z, l, w, h]
-                    bbox3d = np.array([x, y, z, l_real, w_real, h_real])
-                    
-                    detections.append({
-                        'bbox3d': bbox3d,
-                        'score': score,
-                        'cls': cls,
-                        'bbox_2d': (x_c, y_c, w, h),  # For ReID crop extraction
-                        'feat': None 
-                    })
-                    
-        return detections
+
 
     def _get_color(self, track_id):
         """Generate a unique color for each track ID."""
@@ -185,19 +136,17 @@ class TrackerNode(Node):
                 # Draw 3D Bounding Box
                 self._draw_3d_box(frame, x, y, z, l, w, h, track_id, color)
 
-                # Draw Text and Circle at Front Face (Surface)
-                z_front = z - l / 2
-                if z_front > 0:
-                    u = int(x * self.fx / z_front + self.cx)
-                    v = int(y * self.fy / z_front + self.cy)
-                    
-                    # Draw Circle
-                    cv2.circle(frame, (u, v), 5, color, -1)
-                    
-                    vel_text = f"V: {vx:.1f},{vy:.1f},{vz:.1f}"
-                    text = f"ID:{track_id} Z:{z_front:.2f}m"
-                    cv2.putText(frame, text, (u + 10, v), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-                    cv2.putText(frame, vel_text, (u + 10, v + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+                # Draw Text and Circle at center projection
+                u = int(x * self.fx / z + self.cx)
+                v = int(y * self.fy / z + self.cy)
+                
+                # Draw Circle
+                cv2.circle(frame, (u, v), 5, color, -1)
+                
+                vel_text = f"V: {vx:.1f},{vy:.1f},{vz:.1f}"
+                text = f"ID:{track_id} Z:{z:.2f}m"
+                cv2.putText(frame, text, (u + 10, v), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+                cv2.putText(frame, vel_text, (u + 10, v + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
         cv2.imshow("3D Tracker", frame)
         cv2.waitKey(1)
@@ -262,37 +211,66 @@ class TrackerNode(Node):
         
         return None
 
+    def _get_mask_centroid(self, mask_data, target_index, img_w, img_h, fallback_center):
+        """Extract centroid from segmentation mask. Falls back to bbox center."""
+        cx_box, cy_box = fallback_center
+        
+        if mask_data is None or target_index >= mask_data.shape[0]:
+            return cx_box, cy_box
+        
+        mask_arr = mask_data[target_index]
+        if mask_arr.ndim == 3 and mask_arr.shape[0] == 1:
+            mask_arr = mask_arr[0]
+        
+        mask_bin = (mask_arr > 0.5).astype('uint8') * 255
+        
+        try:
+            mask_resized = cv2.resize(mask_bin, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+            M = cv2.moments(mask_resized)
+            if M['m00'] > 0:
+                return int(M['m10'] / M['m00']), int(M['m01'] / M['m00'])
+        except Exception:
+            pass
+        
+        return cx_box, cy_box
+
     def _prepare_detections(self, result, depth_image):
-        # Redefined to match KF state order [x, y, z, l, w, h]
+        # KF state order [x, y, z, l, w, h]
         detections = []
         if result.boxes:
+            img_h, img_w = depth_image.shape[:2]
             boxes = result.boxes.xywh.cpu().numpy()
             scores = result.boxes.conf.cpu().numpy()
             classes = result.boxes.cls.cpu().numpy()
+            mask_data = result.masks.data.cpu().numpy() if result.masks is not None else None
             
             for i, box in enumerate(boxes):
                 x_c, y_c, w, h = box
                 score = scores[i]
                 cls = int(classes[i])
                 
-                depth_m = self._calculate_depth(depth_image, (int(x_c), int(y_c)))
+                # Use mask centroid for more accurate center (falls back to bbox center)
+                cx, cy = self._get_mask_centroid(mask_data, i, img_w, img_h, (x_c, y_c))
+                
+                depth_m = self._calculate_depth(depth_image, (int(cx), int(cy)))
                 
                 if depth_m is not None and depth_m > 0:
                     z = depth_m
-                    x = (x_c - self.cx) * z / self.fx
-                    y = (y_c - self.cy) * z / self.fy
+                    x = (cx - self.cx) * z / self.fx
+                    y = (cy - self.cy) * z / self.fy
                     
                     h_real = h * z / self.fy
                     w_real = w * z / self.fx
                     l_real = 0.5 
                     
-                    # KF State Order: [x, y, z, l, w, h]
                     bbox3d = np.array([x, y, z, l_real, w_real, h_real])
                     
                     detections.append({
                         'bbox3d': bbox3d,
                         'score': score,
-                        'cls': cls
+                        'cls': cls,
+                        'bbox_2d': (cx, cy, w, h),
+                        'img_shape': (img_w, img_h)
                     })
         return detections
 
